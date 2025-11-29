@@ -1,6 +1,8 @@
 package com.tao.orchestrator.client;
 
 import com.tao.orchestrator.config.AppProperties;
+import com.tao.orchestrator.openapi.model.BlacklistCheckRequest;
+import com.tao.orchestrator.openapi.model.BlacklistCheckResponse;
 import com.tao.orchestrator.openapi.model.FeatureRequest;
 import com.tao.orchestrator.openapi.model.FeatureResponse;
 
@@ -30,4 +32,16 @@ public class FeatureClient {
                 .bodyToMono(FeatureResponse.class)
                 .timeout(Duration.ofMillis(props.getFeatureService().getTimeoutMillis()));
     }
+    
+    public Mono<BlacklistCheckResponse> checkBlacklist(String userId, String card, String ip) {
+        BlacklistCheckRequest req = new BlacklistCheckRequest(userId, card, ip);
+
+        return webClient.post()
+                .uri(props.getFeatureService().getBlacklistUrl())
+                .bodyValue(req)
+                .retrieve()
+                .bodyToMono(BlacklistCheckResponse.class)
+                .timeout(Duration.ofMillis(props.getFeatureService().getTimeoutMillis()));
+    }
+
 }

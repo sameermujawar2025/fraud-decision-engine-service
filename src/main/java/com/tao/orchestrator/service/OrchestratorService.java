@@ -5,6 +5,7 @@ import com.tao.orchestrator.client.MlClient;
 import com.tao.orchestrator.client.RuleEngineClient;
 import com.tao.orchestrator.config.AppProperties;
 import com.tao.orchestrator.dto.OrchestratorResponse;
+import com.tao.orchestrator.openapi.model.BlacklistCheckResponse;
 import com.tao.orchestrator.openapi.model.FeatureRequest;
 import com.tao.orchestrator.openapi.model.FeatureResponse;
 import com.tao.orchestrator.openapi.model.MlResponse;
@@ -17,9 +18,14 @@ import java.util.Collections;
 
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 @Service
 public class OrchestratorService {
+	
+	private static final Logger log = LoggerFactory.getLogger(OrchestratorService.class);
+
 
 	private final FeatureClient featureClient;
     private final RuleEngineClient ruleClient;
@@ -45,43 +51,71 @@ public class OrchestratorService {
      * 3. Merge final score + decision
      */
     public Mono<OrchestratorResponse> evaluate(TransactionRequest tx) {
+    	log.info("➡️ Received Transaction for Evaluation: {}", tx.transactionId());
+    	
+    	 log.info("➡️ Received Transaction for Evaluation: {}", tx.transactionId());
 
-        // OUTBOUND DTO (snake_case)
-        FeatureRequest fReq = new FeatureRequest(
-                tx.transactionId(),
-                tx.timestamp(),
-                tx.userId(),
-                tx.cardNumber(),
-                tx.amount(),
-                tx.currency(),
-                tx.transactionType(),
-                tx.paymentChannel(),
-                tx.deviceId(),
-                tx.ipAddress(),
-                tx.currentLatitude(),
-                tx.currentLongitude(),
-                tx.currentCountry()
-        );
+         // ----------- 🔥 STEP 1 — BLACKLIST PRE-CHECK ------------
+         return featureClient.checkBlacklist(tx.userId(), tx.cardNumber(), tx.ipAddress())
+                 .doOnNext(resp -> log.info("BlacklistCheck → {}", resp))
+                 .onErrorResume(e -> {
+                     log.warn("⚠️ Blacklist check failed, continuing normal flow: {}", e.getMessage());
+                     return Mono.just(new BlacklistCheckResponse(false, Collections.emptyList()));
+                 })
+                 .flatMap(bl -> {
 
-        return featureClient.compute(fReq)
-                .flatMap(fr -> {
+                     // If blacklisted → STOP pipeline + return BLOCK
+                     if (bl.is_blacklisted()) {
+                         log.warn("⛔ BLOCKED by Blacklist Pre-Check for {}", tx.transactionId());
 
-                    // Parallel calls
-                    Mono<RuleEvaluationResponse> ruleMono =
-                            ruleClient.evaluate(tx, fr)
-                                    .onErrorResume(e -> Mono.just(defaultRuleResponse(tx)));
+                         return Mono.just(
+                                 new OrchestratorResponse(
+                                         tx.transactionId(),
+                                         null,            // no features
+                                         null,            // no rules
+                                         null,            // no ML
+                                         100.0,           // hard block score
+                                         "BLOCK"          // final decision
+                                 )
+                         );
+                     }
 
-                    Mono<MlResponse> mlMono =
-                            mlClient.predict(tx, fr)
-                                    .onErrorResume(e -> Mono.just(defaultMlResponse(tx)));
+                     // ---------- NOT blacklisted → continue normal flow -----------
 
-                    return Mono.zip(ruleMono, mlMono)
-                            .map(tuple -> merge(tx, fr, tuple.getT1(), tuple.getT2()));
-                });
-    }
+                     FeatureRequest fReq = new FeatureRequest(
+                             tx.transactionId(),
+                             tx.timestamp(),
+                             tx.userId(),
+                             tx.cardNumber(),
+                             tx.amount(),
+                             tx.currency(),
+                             tx.ipAddress(),
+                             tx.currentLatitude(),
+                             tx.currentLongitude(),
+                             tx.currentCountry()
+                     );
+
+                     return featureClient.compute(fReq)
+                             .doOnNext(fr -> log.info("FeatureResponse Received → {}", fr))
+                             .flatMap(fr -> {
+
+                                 Mono<RuleEvaluationResponse> ruleMono =
+                                         ruleClient.evaluate(tx, fr)
+                                                 .onErrorResume(e -> Mono.just(defaultRuleResponse(tx)));
+
+                                 Mono<MlResponse> mlMono =
+                                         mlClient.predict(tx, fr)
+                                                 .onErrorResume(e -> Mono.just(defaultMlResponse(tx)));
+
+                                 return Mono.zip(ruleMono, mlMono)
+                                         .map(tuple -> merge(tx, fr, tuple.getT1(), tuple.getT2()));
+                             });
+                 });
+     }
 
     /** Default Rule Response if rule-engine fails */
     private RuleEvaluationResponse defaultRuleResponse(TransactionRequest tx) {
+    	log.warn("Using Default Rule Response for {}", tx.transactionId());
         return new RuleEvaluationResponse(
                 tx.clientId(),
                 tx.transactionId(),
@@ -93,6 +127,7 @@ public class OrchestratorService {
 
     /** Default ML Response if ml-service fails */
     private MlResponse defaultMlResponse(TransactionRequest tx) {
+    	log.warn("Using Default ML Response for {}", tx.transactionId());
         ModelScores scores = new ModelScores(0.0, 0.0, 0.0);
         return new MlResponse(
                 tx.transactionId(),
@@ -125,6 +160,7 @@ public class OrchestratorService {
                 combined >= props.getThresholds().getChallenge() ? "CHALLENGE" :
                 "APPROVE";
 
+        log.info("Final Decision for {} → {}, combinedScore={}", tx.transactionId(), decision, combined);
         return new OrchestratorResponse(
                 tx.transactionId(),
                 fr,

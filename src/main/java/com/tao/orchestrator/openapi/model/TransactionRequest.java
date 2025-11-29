@@ -25,15 +25,6 @@ public record TransactionRequest(
         @JsonProperty("currency")
         String currency,
 
-        @JsonProperty("transaction_type")
-        String transactionType,
-
-        @JsonProperty("payment_channel")
-        String paymentChannel,
-
-        @JsonProperty("device_id")
-        String deviceId,
-
         @JsonProperty("ip_address")
         String ipAddress,
 

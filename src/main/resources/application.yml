@@ -6,6 +6,7 @@ server:
 orchestrator:
   feature-service:
     url: http://localhost:8086/api/v1/features/compute
+    blacklistUrl: http://localhost:8086/blacklist/check
     timeoutMillis: 1500
   rule-engine:
     url: http://localhost:8585/api/v1/rules/evaluate
