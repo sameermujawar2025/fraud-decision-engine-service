@@ -37,7 +37,7 @@ public class MlClient {
                 fr.features().countryChangeFlag(),
                 fr.features().hourOfDay(),
                 fr.features().highValueFlag(),
-                fr.features().blacklistFlag()
+                fr.features().blacklistFlag() == null ? false : fr.features().blacklistFlag()
         );
 
         MlRequest req = new MlRequest(

@@ -7,13 +7,14 @@ orchestrator:
   feature-service:
     url: http://localhost:8086/api/v1/features/compute
     blacklistUrl: http://localhost:8086/blacklist/check
-    timeoutMillis: 1500
+    timeoutMillis: 3000
   rule-engine:
     url: http://localhost:8585/api/v1/rules/evaluate
-    timeoutMillis: 800
+    configUrl: http://localhost:8585/api/v1/rule-config
+    timeoutMillis: 2000
   ml-service:
     url: http://localhost:8088/api/v1/ml/predict
-    timeoutMillis: 1000
+    timeoutMillis: 3000
 
   weighting:
     ruleWeight: 0.7

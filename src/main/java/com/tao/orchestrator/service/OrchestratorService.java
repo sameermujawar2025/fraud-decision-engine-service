@@ -10,10 +10,12 @@ import com.tao.orchestrator.openapi.model.FeatureRequest;
 import com.tao.orchestrator.openapi.model.FeatureResponse;
 import com.tao.orchestrator.openapi.model.MlResponse;
 import com.tao.orchestrator.openapi.model.MlResponse.ModelScores;
+import com.tao.orchestrator.openapi.model.RuleConfigResponse;
 import com.tao.orchestrator.openapi.model.RuleEvaluationResponse;
 import com.tao.orchestrator.openapi.model.RuleEvaluationResponse.RuleHit;
 import com.tao.orchestrator.openapi.model.TransactionRequest;
 
+import java.math.BigDecimal;
 import java.util.Collections;
 
 import org.springframework.stereotype.Service;
@@ -50,72 +52,102 @@ public class OrchestratorService {
      * 2. In parallel: rule-engine + ML-service
      * 3. Merge final score + decision
      */
+ // =============================================================
+    // 🚀 MAIN ORCHESTRATION PIPELINE
+    // =============================================================
     public Mono<OrchestratorResponse> evaluate(TransactionRequest tx) {
-    	log.info("➡️ Received Transaction for Evaluation: {}", tx.transactionId());
-    	
-    	 log.info("➡️ Received Transaction for Evaluation: {}", tx.transactionId());
 
-         // ----------- 🔥 STEP 1 — BLACKLIST PRE-CHECK ------------
-         return featureClient.checkBlacklist(tx.userId(), tx.cardNumber(), tx.ipAddress())
-                 .doOnNext(resp -> log.info("BlacklistCheck → {}", resp))
-                 .onErrorResume(e -> {
-                     log.warn("⚠️ Blacklist check failed, continuing normal flow: {}", e.getMessage());
-                     return Mono.just(new BlacklistCheckResponse(false, Collections.emptyList()));
-                 })
-                 .flatMap(bl -> {
+        log.info("➡️ Received Transaction for Evaluation: {}", tx.transactionId());
 
-                     // If blacklisted → STOP pipeline + return BLOCK
-                     if (bl.is_blacklisted()) {
-                         log.warn("⛔ BLOCKED by Blacklist Pre-Check for {}", tx.transactionId());
+        // ----------- 1️⃣ FETCH RULE CONFIG DYNAMICALLY -------------
+        Mono<RuleConfigResponse> cfgMono =
+                ruleClient.getConfig(tx.clientId())
+                        .doOnNext(cfg -> log.info("RuleConfig Received → {}", cfg))
+                        .onErrorResume(e -> {
+                            log.warn("⚠️ RuleConfig API FAILED → Using defaults {}", e.getMessage());
+                            return Mono.just(defaultConfig(tx.clientId()));
+                        });
 
-                         return Mono.just(
-                                 new OrchestratorResponse(
-                                         tx.transactionId(),
-                                         null,            // no features
-                                         null,            // no rules
-                                         null,            // no ML
-                                         100.0,           // hard block score
-                                         "BLOCK"          // final decision
-                                 )
-                         );
-                     }
+        // ----------- 2️⃣ BLACKLIST PRE-CHECK -----------------------
+        Mono<BlacklistCheckResponse> blacklistMono =
+                featureClient.checkBlacklist(tx.userId(), tx.cardNumber(), tx.ipAddress())
+                        .doOnNext(r -> log.info("BlacklistCheck → {}", r))
+                        .onErrorResume(e -> {
+                            log.warn("⚠️ Blacklist API FAILED → Skipping blacklist {}", e.getMessage());
+                            return Mono.just(new BlacklistCheckResponse(false, Collections.emptyList()));
+                        });
 
-                     // ---------- NOT blacklisted → continue normal flow -----------
+        return Mono.zip(cfgMono, blacklistMono)
+                .flatMap(tuple -> {
 
-                     FeatureRequest fReq = new FeatureRequest(
-                             tx.transactionId(),
-                             tx.timestamp(),
-                             tx.userId(),
-                             tx.cardNumber(),
-                             tx.amount(),
-                             tx.currency(),
-                             tx.ipAddress(),
-                             tx.currentLatitude(),
-                             tx.currentLongitude(),
-                             tx.currentCountry()
-                     );
+                    RuleConfigResponse cfg = tuple.getT1();
+                    BlacklistCheckResponse bl = tuple.getT2();
 
-                     return featureClient.compute(fReq)
-                             .doOnNext(fr -> log.info("FeatureResponse Received → {}", fr))
-                             .flatMap(fr -> {
+                    // HARD BLOCK
+                    if (bl.is_blacklisted()) {
+                        log.warn("⛔ HARD BLOCKED by Blacklist Pre-Check for {}", tx.transactionId());
+                        return Mono.just(new OrchestratorResponse(
+                                tx.transactionId(),
+                                null,
+                                null,
+                                null,
+                                100.0,
+                                "BLOCK"
+                        ));
+                    }
 
-                                 Mono<RuleEvaluationResponse> ruleMono =
-                                         ruleClient.evaluate(tx, fr)
-                                                 .onErrorResume(e -> Mono.just(defaultRuleResponse(tx)));
+                    // ----------- 3️⃣ FEATURE SERVICE -----------------------
+                    FeatureRequest fReq = new FeatureRequest(
+                            tx.transactionId(),
+                            tx.timestamp(),
+                            tx.userId(),
+                            tx.cardNumber(),
+                            tx.amount(),
+                            tx.currency(),
+                            tx.ipAddress(),
+                            tx.currentLatitude(),
+                            tx.currentLongitude(),
+                            tx.currentCountry()
+                    );
 
-                                 Mono<MlResponse> mlMono =
-                                         mlClient.predict(tx, fr)
-                                                 .onErrorResume(e -> Mono.just(defaultMlResponse(tx)));
+                    return featureClient.compute(fReq)
+                            .doOnNext(fr -> log.info("FeatureResponse → {}", fr))
+                            .flatMap(fr -> runRulesAndMl(tx, fr, cfg));
+                });
+    }
 
-                                 return Mono.zip(ruleMono, mlMono)
-                                         .map(tuple -> merge(tx, fr, tuple.getT1(), tuple.getT2()));
-                             });
-                 });
-     }
+    // =============================================================
+    // 🚀 PARALLEL RULE ENGINE + ML EXECUTION
+    // =============================================================
+    private Mono<OrchestratorResponse> runRulesAndMl(
+            TransactionRequest tx,
+            FeatureResponse fr,
+            RuleConfigResponse cfg
+    ) {
 
-    /** Default Rule Response if rule-engine fails */
+        Mono<RuleEvaluationResponse> ruleMono =
+                ruleClient.evaluate(tx, fr)
+                .onErrorResume(e -> {
+                    log.error("RuleEngine failed → {}", e.getMessage());
+                    return Mono.just(defaultRuleResponse(tx));
+                });
+
+        Mono<MlResponse> mlMono =
+                mlClient.predict(tx, fr)
+                .onErrorResume(e -> {
+                    log.error("ML failed → {}", e.getMessage());
+                    return Mono.just(defaultMlResponse(tx));
+                });
+
+        return Mono.zip(ruleMono, mlMono)
+                .map(tuple -> merge(tx, fr, tuple.getT1(), tuple.getT2(), cfg));
+    }
+
+    // =============================================================
+    // 🚀 DEFAULT RESPONSES (FAIL-SAFE)
+    // =============================================================
     private RuleEvaluationResponse defaultRuleResponse(TransactionRequest tx) {
-    	log.warn("Using Default Rule Response for {}", tx.transactionId());
+        log.warn("Using Default Rule Response for {}", tx.transactionId());
         return new RuleEvaluationResponse(
                 tx.clientId(),
                 tx.transactionId(),
@@ -125,42 +157,38 @@ public class OrchestratorService {
         );
     }
 
-    /** Default ML Response if ml-service fails */
     private MlResponse defaultMlResponse(TransactionRequest tx) {
-    	log.warn("Using Default ML Response for {}", tx.transactionId());
-        ModelScores scores = new ModelScores(0.0, 0.0, 0.0);
-        return new MlResponse(
-                tx.transactionId(),
-                scores,
-                0.0
-        );
+        log.warn("Using Default ML Response for {}", tx.transactionId());
+        ModelScores scores = new MlResponse.ModelScores(0.0, 0.0, 0.0);
+        return new MlResponse(tx.transactionId(), scores, 0.0);
     }
 
-    /**
-     * Merge feature + rule + ml response → final decision
-     */
+    // =============================================================
+    // 🚀 DYNAMIC MERGE LOGIC WITH RUNTIME RULE CONFIG
+    // =============================================================
     private OrchestratorResponse merge(
             TransactionRequest tx,
             FeatureResponse fr,
             RuleEvaluationResponse rr,
-            MlResponse ml
+            MlResponse ml,
+            RuleConfigResponse cfg
     ) {
 
         double ruleScore = rr.totalScore() == null ? 0 : rr.totalScore();
         double mlScore = ml.ensembleScore() == null ? 0 : ml.ensembleScore();
 
-        // Weighted combination
         double combined =
-                props.getWeighting().getRuleWeight() * ruleScore +
-                props.getWeighting().getMlWeight() * mlScore;
+                cfg.ruleWeight().doubleValue() * ruleScore +
+                cfg.mlWeight().doubleValue() * mlScore;
 
-        // Decision thresholds
         String decision =
-                combined >= props.getThresholds().getBlock() ? "BLOCK" :
-                combined >= props.getThresholds().getChallenge() ? "CHALLENGE" :
+                combined >= cfg.blockThreshold() ? "BLOCK" :
+                combined >= cfg.challengeThreshold() ? "CHALLENGE" :
                 "APPROVE";
 
-        log.info("Final Decision for {} → {}, combinedScore={}", tx.transactionId(), decision, combined);
+        log.info("🎯 FINAL DECISION for {} → {} (score={})",
+                tx.transactionId(), decision, combined);
+
         return new OrchestratorResponse(
                 tx.transactionId(),
                 fr,
@@ -168,6 +196,19 @@ public class OrchestratorService {
                 ml,
                 combined,
                 decision
+        );
+    }
+
+    // =============================================================
+    // 🚀 FALLBACK CONFIG WHEN RULE-CONFIG API FAILS
+    // =============================================================
+    private RuleConfigResponse defaultConfig(String clientId) {
+        return new RuleConfigResponse(
+                clientId,
+                BigDecimal.valueOf(props.getWeighting().getRuleWeight()),
+                BigDecimal.valueOf(props.getWeighting().getMlWeight()),
+                props.getThresholds().getBlock(),
+                props.getThresholds().getChallenge()
         );
     }
 }

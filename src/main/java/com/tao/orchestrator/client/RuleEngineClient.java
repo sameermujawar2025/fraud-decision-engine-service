@@ -6,6 +6,7 @@ import com.tao.orchestrator.config.AppProperties;
 import com.tao.orchestrator.dto.RuleFeatureDto;
 import com.tao.orchestrator.openapi.model.FeatureResponse;
 import com.tao.orchestrator.openapi.model.FeatureVector;
+import com.tao.orchestrator.openapi.model.RuleConfigResponse;
 import com.tao.orchestrator.openapi.model.RuleEvaluationRequest;
 import com.tao.orchestrator.openapi.model.RuleEvaluationResponse;
 import com.tao.orchestrator.openapi.model.TransactionRequest;
@@ -67,5 +68,15 @@ public class RuleEngineClient {
                 .bodyValue(req)
                 .retrieve()
                 .bodyToMono(RuleEvaluationResponse.class);
+    }
+    
+    public Mono<RuleConfigResponse> getConfig(String clientId) {
+        String url = props.getRuleEngine().getConfigUrl() + "/" + clientId;
+
+        return ruleClient.get()
+                .uri(url)
+                .retrieve()
+                .bodyToMono(RuleConfigResponse.class)
+                .timeout(Duration.ofMillis(props.getRuleEngine().getTimeoutMillis()));
     }
 }

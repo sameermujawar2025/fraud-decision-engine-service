@@ -17,6 +17,7 @@ public class AppProperties {
 	public static class Service {
 		private String url;
 		private String blacklistUrl;
+		private String configUrl;
 		private long timeoutMillis = 1500;
 
 		public String getUrl() {
@@ -33,6 +34,15 @@ public class AppProperties {
 
 		public void setBlacklistUrl(String blacklistUrl) {
 			this.blacklistUrl = blacklistUrl;
+		}
+		
+
+		public String getConfigUrl() {
+			return configUrl;
+		}
+
+		public void setConfigUrl(String configUrl) {
+			this.configUrl = configUrl;
 		}
 
 		public long getTimeoutMillis() {
